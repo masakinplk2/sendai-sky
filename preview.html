@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>仙台の空 — 見た目の確認</title>
+<style>
+  body { margin: 12px; background: #1c1f26; color: #dde; font: 12px/1.4 system-ui, sans-serif; }
+  h2 { font-size: 13px; margin: 14px 0 6px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; }
+  figure { margin: 0; }
+  figcaption { opacity: .75; margin-bottom: 2px; }
+  iframe { border: 0; display: block; border-radius: 4px; }
+</style>
+</head>
+<body>
+<!-- index.html をURLパラメータ違いで並べて見るだけの確認用ページ（ウィジェット本体ではない） -->
+<div id="root"></div>
+<script>
+  const W = 300, H = 200;
+  const groups = [
+    ['晴れ（8月）', [['朝 04:50', 'time=04:50&weather=clear&date=2026-08-05'], ['昼 12:00', 'time=12:00&weather=clear&date=2026-08-05'], ['夕 18:40', 'time=18:40&weather=clear&date=2026-08-05'], ['夜 22:00', 'time=22:00&weather=clear&date=2026-08-05']]],
+    ['雨（6月）', [['朝 04:30', 'time=04:30&weather=rain&date=2026-06-25'], ['昼 12:00', 'time=12:00&weather=rain&date=2026-06-25'], ['夕 19:00', 'time=19:00&weather=rain&date=2026-06-25'], ['夜 22:00', 'time=22:00&weather=rain&date=2026-06-25']]],
+    ['雪（1月）', [['朝 06:55', 'time=06:55&weather=snow&date=2026-01-20&temp=-2'], ['昼 12:00', 'time=12:00&weather=snow&date=2026-01-20&temp=1'], ['夕 16:40', 'time=16:40&weather=snow&date=2026-01-20&temp=0'], ['夜 22:00', 'time=22:00&weather=snow&date=2026-01-20&temp=-3']]],
+    ['四季', [['春 4/10', 'time=11:00&weather=clear&date=2026-04-10&temp=14'], ['夏 7/20', 'time=13:00&weather=clear&date=2026-07-20&temp=29'], ['秋 11/5', 'time=15:20&weather=clear&date=2026-11-05&temp=15'], ['冬 12/20 18:30 雪', 'time=18:30&weather=snow&date=2026-12-20']]],
+    ['そのほか', [['くもり', 'time=10:00&weather=cloudy&date=2026-11-27&temp=6'], ['霧', 'time=06:30&weather=fog&date=2026-10-15&temp=9'], ['満月の夜 11/24', 'time=21:00&weather=clear&date=2026-11-24'], ['12月 晴れの夜', 'time=19:30&weather=clear&date=2026-12-12&temp=3']]],
+    ['サイズ', [['280×200', 'time=17:10&weather=clear&date=2026-10-10', 280, 200], ['450×300', 'time=05:20&weather=clear&date=2026-05-01', 450, 300], ['いま（実データ）', '', 300, 200]]],
+  ];
+  const root = document.getElementById('root');
+  for (const [title, items] of groups) {
+    const h = document.createElement('h2'); h.textContent = title; root.append(h);
+    const row = document.createElement('div'); row.className = 'row'; root.append(row);
+    for (const [label, query, w = W, hh = H] of items) {
+      const f = document.createElement('figure');
+      const c = document.createElement('figcaption'); c.textContent = label;
+      const i = document.createElement('iframe'); i.width = w; i.height = hh; i.src = 'index.html' + (query ? '?' + query : '');
+      f.append(c, i); row.append(f);
+    }
+  }
+</script>
+</body>
+</html>

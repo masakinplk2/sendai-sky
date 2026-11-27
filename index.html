@@ -1,0 +1,815 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>仙台の空</title>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #0b1836; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #info {
+    position: fixed; left: 10px; bottom: 8px; color: #fff; pointer-events: none;
+    font-family: system-ui, -apple-system, "Hiragino Sans", "Yu Gothic UI", "Noto Sans JP", sans-serif;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, .75), 0 0 8px rgba(0, 0, 0, .45);
+    line-height: 1.25; white-space: nowrap;
+  }
+  #clock { font-size: clamp(18px, 6.5vw, 26px); font-weight: 600; letter-spacing: .02em; font-variant-numeric: tabular-nums; }
+  #sub { font-size: clamp(10px, 3.2vw, 12px); opacity: .95; }
+  #credit {
+    position: fixed; right: 6px; top: 4px; font: 8px/1 system-ui, sans-serif;
+    color: rgba(255, 255, 255, .5); text-decoration: none; text-shadow: 0 0 2px rgba(0, 0, 0, .5);
+  }
+</style>
+</head>
+<body>
+<canvas id="sky" role="img" aria-label="仙台の今の空"></canvas>
+<div id="info"><div id="clock"></div><div id="sub"></div></div>
+<a id="credit" href="https://open-meteo.com/" target="_blank" rel="noopener">Weather data by Open-Meteo.com</a>
+<script>
+(() => {
+  'use strict';
+
+  // ───────── 設定 ─────────
+  const LAT = 38.27, LON = 140.87;            // 仙台
+  const REFRESH_MS = 15 * 60 * 1000;          // 天気の再取得間隔
+  const API = 'https://api.open-meteo.com/v1/forecast?latitude=' + LAT + '&longitude=' + LON +
+    '&current=temperature_2m,weather_code,cloud_cover&daily=sunrise,sunset' +
+    '&timezone=Asia%2FTokyo&forecast_days=1';
+  const JST = 9 * 3600 * 1000;
+
+  // ───────── 小道具 ─────────
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smooth = (u) => { u = clamp(u, 0, 1); return u * u * (3 - 2 * u); };
+  const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+  const rgb = (c, a = 1) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
+  const mod = (a, n) => ((a % n) + n) % n;
+  const hash = (n) => { const x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
+  const hash2 = (i, j) => { const x = Math.sin(i * 127.1 + j * 311.7) * 43758.5453; return x - Math.floor(x); };
+  const rng = (seed) => () => {                 // mulberry32：毎回同じ景色になるよう乱数は種つき
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+  // なめらかなノイズ（px を渡すと横方向に継ぎ目なく繰り返す）。雲と山の稜線に使う
+  function vnoise(x, y, px) {
+    const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+    const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+    const a = px ? mod(xi, px) : xi, b = px ? mod(xi + 1, px) : xi + 1;
+    const n00 = hash2(a, yi), n10 = hash2(b, yi), n01 = hash2(a, yi + 1), n11 = hash2(b, yi + 1);
+    return (n00 + (n10 - n00) * u) * (1 - v) + (n01 + (n11 - n01) * u) * v;
+  }
+  function fbm(x, y, oct, px = 0) {
+    let sum = 0, amp = .5, norm = 0;
+    for (let i = 0; i < oct; i++) { sum += amp * vnoise(x, y, px); norm += amp; x *= 2; y *= 2; px *= 2; amp *= .5; }
+    return sum / norm;
+  }
+  const offscreen = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+
+  // ───────── URLパラメータ（確認用の上書き） ─────────
+  // ?time=18:30&date=2026-12-20&weather=snow&temp=-1
+  const q = new URLSearchParams(location.search);
+  const ov = { weather: null, temp: null, date: false };
+  {
+    const w = (q.get('weather') || '').toLowerCase();
+    const alias = { sunny: 'clear', clear: 'clear', cloudy: 'cloudy', cloud: 'cloudy', rain: 'rain', snow: 'snow', fog: 'fog' };
+    if (alias[w]) ov.weather = alias[w];
+    const t = parseFloat(q.get('temp'));
+    if (Number.isFinite(t)) ov.temp = t;
+  }
+  const timeOffset = (() => {
+    const tm = /^(\d{1,2}):(\d{2})$/.exec(q.get('time') || '');
+    const dm = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(q.get('date') || '');
+    if (!tm && !dm) return 0;
+    ov.date = !!dm;
+    const n = new Date(Date.now() + JST);
+    const target = Date.UTC(
+      dm ? +dm[1] : n.getUTCFullYear(), dm ? +dm[2] - 1 : n.getUTCMonth(), dm ? +dm[3] : n.getUTCDate(),
+      tm ? +tm[1] : n.getUTCHours(), tm ? +tm[2] : n.getUTCMinutes(), tm ? 0 : n.getUTCSeconds()) - JST;
+    return target - Date.now();
+  })();
+  const nowMs = () => Date.now() + timeOffset;
+
+  // ───────── 天文計算 ─────────
+  // 日の出・日の入り（APIが使えないとき・日付を上書きしたときの計算値）
+  function solar(doy) {
+    const rad = Math.PI / 180;
+    const decl = -23.44 * Math.cos(2 * Math.PI * (doy + 10) / 365);
+    const B = 2 * Math.PI * (doy - 81) / 364;
+    const eot = 9.87 * Math.sin(2 * B) - 7.53 * Math.cos(B) - 1.5 * Math.sin(B);  // 均時差（分）
+    const noon = 12 + (135 - LON) * 4 / 60 - eot / 60;
+    const cosW = (Math.sin(-0.833 * rad) - Math.sin(LAT * rad) * Math.sin(decl * rad)) /
+                 (Math.cos(LAT * rad) * Math.cos(decl * rad));
+    const w = Math.acos(clamp(cosW, -1, 1)) / rad / 15;
+    return { sunrise: noon - w, sunset: noon + w, noon, maxAlt: 90 - LAT + decl };
+  }
+  // 月齢（0〜29.53）。2000-01-06 18:14 UTC の新月からの朔望周期で求める
+  const SYNODIC = 29.530588853;
+  const moonAge = (ms) => mod(ms / 86400000 + 2440587.5 - 2451550.1, SYNODIC);
+
+  // ───────── 天気 ─────────
+  const KIND = {
+    clear:  { cloud: .16, overcast: 0,   atmos: 0,   label: '晴れ' },
+    partly: { cloud: .45, overcast: .15, atmos: .04, label: '晴れ時々くもり' },
+    cloudy: { cloud: .9,  overcast: .8,  atmos: .12, label: 'くもり' },
+    rain:   { cloud: 1,   overcast: .95, atmos: .3,  label: '雨' },
+    snow:   { cloud: 1,   overcast: .9,  atmos: .34, label: '雪' },
+    fog:    { cloud: .7,  overcast: .7,  atmos: .62, label: '霧' },
+  };
+  // WMO天気コード → [種類, ひとこと, 強さ]
+  function fromWmo(code) {
+    if (code === 0) return ['clear', '快晴', 0];
+    if (code === 1) return ['clear', '晴れ', 0];
+    if (code === 2) return ['partly', '晴れ時々くもり', 0];
+    if (code === 3) return ['cloudy', 'くもり', 0];
+    if (code === 45 || code === 48) return ['fog', '霧', 0];
+    if (code >= 51 && code <= 57) return ['rain', '霧雨', .4];
+    if (code >= 61 && code <= 67) return ['rain', code === 61 ? '小雨' : code === 65 ? '強い雨' : '雨', code === 61 ? .55 : code === 65 ? 1 : .8];
+    if (code >= 71 && code <= 77) return ['snow', code === 75 ? '大雪' : '雪', code === 71 ? .55 : code === 75 ? 1 : .8];
+    if (code >= 80 && code <= 82) return ['rain', 'にわか雨', code === 80 ? .6 : 1];
+    if (code === 85 || code === 86) return ['snow', 'にわか雪', code === 85 ? .6 : 1];
+    if (code >= 95) return ['rain', '雷雨', 1];
+    return ['cloudy', 'くもり', 0];
+  }
+  const live = { ok: false, at: 0, kind: 'clear', label: null, intensity: .8, cloud: null, temp: null, sunrise: null, sunset: null, day: '' };
+
+  const hourOf = (iso) => { const m = /T(\d\d):(\d\d)/.exec(iso || ''); return m ? +m[1] + m[2] / 60 : null; };
+  async function fetchWeather() {
+    try {
+      const r = await fetch(API, { cache: 'no-store' });
+      if (!r.ok) throw new Error('http');
+      const j = await r.json();
+      const [kind, label, intensity] = fromWmo(j.current.weather_code);
+      Object.assign(live, {
+        ok: true, at: Date.now(), kind, label, intensity: intensity || .8,
+        cloud: Number.isFinite(j.current.cloud_cover) ? j.current.cloud_cover / 100 : null,
+        temp: Number.isFinite(j.current.temperature_2m) ? j.current.temperature_2m : null,
+        sunrise: hourOf(j.daily.sunrise[0]), sunset: hourOf(j.daily.sunset[0]), day: j.daily.time[0],
+      });
+    } catch (e) {
+      // 失敗してもエラーは出さない。古すぎるデータは捨てて、時刻だけで描画を続ける
+      if (Date.now() - live.at > 60 * 60 * 1000) live.ok = false;
+    }
+  }
+
+  // ───────── シーン（各レイヤーが参照する共有状態） ─────────
+  const canvas = document.getElementById('sky');
+  const ctx = canvas.getContext('2d');
+  const reduceMq = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const s = {
+    W: 300, H: 200, dpr: 1, t: 0, dt: 0, reduced: reduceMq.matches, stamp: '',
+    hour: 12, month: 1, sunrise: 6, sunset: 18, noon: 12, maxAlt: 50,
+    day: 1, night: 0, ambient: 1, dim: 0, warm: 0, lights: 0, atmos: 0,
+    dark: [8, 12, 24], haze: [200, 220, 240],
+    sky: { top: [0, 0, 0], mid: [0, 0, 0], bot: [0, 0, 0] },
+    sun: { x: 0, y: 0, e: 0, up: false, side: -1 }, moon: { x: 0, y: 0, up: false, lit: 0 },
+    moonPhase: 0, season: 'winter', illumination: false,
+    weather: { kind: 'clear', cloud: .2, overcast: 0, intensity: .8, label: null, temp: null },
+  };
+  const shade = (c) => mix(c, s.dark, s.dim);   // 地上の色を時刻に合わせて暗くする
+
+  //            上空            中ほど           地平線
+  const NIGHT = [[4, 9, 28],     [10, 22, 52],    [24, 40, 74]];
+  const DAWN  = [[24, 40, 86],   [96, 78, 128],   [238, 150, 104]];
+  const RISE  = [[70, 124, 200], [238, 196, 164], [255, 184, 108]];
+  const DAY   = [[26, 108, 214], [84, 160, 236],  [200, 228, 246]];
+  const GOLD  = [[52, 112, 198], [238, 196, 150], [255, 176, 96]];
+  const SET   = [[40, 58, 124],  [226, 110, 112], [255, 132, 52]];
+  const DUSK  = [[14, 24, 64],   [60, 46, 104],   [172, 82, 104]];
+  function skyAt(h, sr, ss) {
+    const K = [[sr - 1.6, NIGHT], [sr - .7, DAWN], [sr, RISE], [sr + 1.3, DAY], [ss - 1.4, DAY],
+               [ss - .5, GOLD], [ss + .1, SET], [ss + .6, DUSK], [ss + 1.5, NIGHT]];
+    if (h <= K[0][0] || h >= K[K.length - 1][0]) return NIGHT;
+    let i = 0; while (h > K[i + 1][0]) i++;
+    const u = smooth((h - K[i][0]) / (K[i + 1][0] - K[i][0]));
+    return [0, 1, 2].map((k) => mix(K[i][1][k], K[i + 1][1][k], u));
+  }
+
+  const infoClock = document.getElementById('clock');
+  const infoSub = document.getElementById('sub');
+  let infoText = '';
+
+  function update() {
+    const ms = nowMs();
+    const d = new Date(ms + JST);
+    const y = d.getUTCFullYear(), mo = d.getUTCMonth(), dd = d.getUTCDate();
+    s.hour = d.getUTCHours() + d.getUTCMinutes() / 60 + d.getUTCSeconds() / 3600;
+    s.month = mo + 1;
+    s.season = s.month >= 3 && s.month <= 5 ? 'spring' : s.month <= 8 && s.month >= 6 ? 'summer' : s.month >= 9 && s.month <= 11 ? 'autumn' : 'winter';
+
+    // 太陽：今日のAPI値があればそれを、なければ計算値を使う
+    const sol = solar((Date.UTC(y, mo, dd) - Date.UTC(y, 0, 0)) / 86400000);
+    const iso = `${y}-${String(mo + 1).padStart(2, '0')}-${String(dd).padStart(2, '0')}`;
+    const useApi = live.ok && !ov.date && live.day === iso && live.sunrise != null && live.sunset != null;
+    s.sunrise = useApi ? live.sunrise : sol.sunrise;
+    s.sunset = useApi ? live.sunset : sol.sunset;
+    s.noon = (s.sunrise + s.sunset) / 2;
+    s.maxAlt = sol.maxAlt;
+    s.moonPhase = moonAge(ms) / SYNODIC;
+
+    // 天気：URLの上書き > API > 既定（晴れ・表示なし）
+    const kind = ov.weather || (live.ok ? live.kind : 'clear');
+    const k = KIND[kind];
+    const w = s.weather;
+    w.kind = kind === 'partly' ? 'clear' : kind;
+    w.cloud = !ov.weather && live.ok && live.cloud != null ? Math.max(live.cloud, kind === 'clear' ? 0 : k.cloud * .8) : k.cloud;
+    w.overcast = kind === 'clear' || kind === 'partly' ? clamp((w.cloud - .3) * .5, 0, .3) : k.overcast;
+    w.intensity = ov.weather ? .85 : live.intensity;
+    w.label = ov.weather ? k.label : live.ok ? live.label : null;
+    w.temp = ov.temp != null ? ov.temp : live.ok && !ov.date ? live.temp : null;
+    s.atmos = k.atmos;
+
+    // 明るさ
+    const h = s.hour, sr = s.sunrise, ss = s.sunset;
+    s.day = smooth((h - (sr - .6)) / 1.4) * (1 - smooth((h - (ss - .8)) / 1.4));
+    s.night = 1 - smooth((h - (sr - 1.5)) / 1.1) * (1 - smooth((h - (ss + .4)) / 1.1));
+    s.ambient = s.day * (1 - w.overcast * .35);
+    s.dim = (1 - s.ambient) * .82;
+    s.lights = smooth((.5 - s.ambient) / .4);
+    s.illumination = s.month === 12 && s.ambient < .35 && (h >= 16 || h < 1);
+
+    // 空の色（くもり・雨・雪のときは灰色に寄せる）
+    const c = skyAt(h, sr, ss);
+    ['top', 'mid', 'bot'].forEach((key, i) => {
+      const lum = (c[i][0] * .3 + c[i][1] * .59 + c[i][2] * .11) * .92 + 6;
+      s.sky[key] = mix(c[i], [lum, lum + 2, lum + 7], w.overcast * .8);
+    });
+    s.dark = mix([6, 10, 22], s.sky.bot, .16);
+    s.haze = mix(s.sky.bot, s.sky.mid, .35);
+
+    // 太陽：日の出→日の入りで左から右へ。南中高度は季節で変わる
+    const f = (h - sr) / (ss - sr), e = Math.sin(Math.PI * f);
+    s.sun.up = f > -.12 && f < 1.12;
+    s.sun.e = e; s.sun.side = f < .5 ? -1 : 1;
+    s.sun.x = s.W * (.1 + .8 * f);
+    s.sun.y = s.H * .7 - e * s.H * (.34 + .26 * clamp((sol.maxAlt - 28) / 47, 0, 1));
+    s.warm = s.sun.up ? (1 - smooth(Math.max(e, 0) * 2.4)) * (1 - w.overcast) : 0;
+    // 月：月齢ぶんだけ太陽より遅れて南中する（新月は太陽と一緒、満月は真夜中）
+    const md = mod(h - (s.noon + s.moonPhase * 24) + 12, 24) - 12, mf = (md + 6.2) / 12.4;
+    s.moon.up = mf > -.05 && mf < 1.05;
+    s.moon.x = s.W * (.12 + .76 * mf); s.moon.y = s.H * .7 - Math.sin(Math.PI * mf) * s.H * .52;
+    s.moon.lit = (1 - Math.cos(2 * Math.PI * s.moonPhase)) / 2;
+
+    // 動かない層（空・山・街・木）は15秒ごと、または条件が変わったときだけ描き直す
+    s.stamp = [s.W, s.H, s.dpr, Math.floor(ms / 15000), kind, w.cloud.toFixed(2), live.at].join('|');
+
+    // 左下の文字
+    const hh = String(d.getUTCHours()).padStart(2, '0'), mm = String(d.getUTCMinutes()).padStart(2, '0');
+    let sub = `${mo + 1}月${dd}日(${'日月火水木金土'[d.getUTCDay()]})`;
+    const wx = [w.label, w.temp != null ? Math.round(w.temp) + '℃' : null].filter(Boolean).join(' ');
+    if (wx) sub += '　' + wx;
+    if (infoText !== hh + mm + sub) {
+      infoText = hh + mm + sub;
+      infoClock.textContent = `${hh}:${mm}`;
+      infoSub.textContent = sub;
+    }
+  }
+
+  // ═════════ レイヤー ═════════
+  // 1レイヤー＝1関数。奥から手前の順に layers に並べる。構図は「少し高い場所から望遠で見た仙台」で統一。
+  // 追加するときは draw(ctx, s) を書いて配列に足すだけ（例：右下の「ストリークの炎」）。
+
+  // 1. 空のグラデーションと、太陽のまわりの明るみ
+  function skyLayer(ctx, s) {
+    const g = ctx.createLinearGradient(0, 0, 0, s.H * .78);
+    g.addColorStop(0, rgb(s.sky.top)); g.addColorStop(.35, rgb(mix(s.sky.top, s.sky.mid, .55)));
+    g.addColorStop(.7, rgb(s.sky.mid)); g.addColorStop(1, rgb(s.sky.bot));
+    ctx.fillStyle = g; ctx.fillRect(0, 0, s.W, s.H);
+    if (s.sun.up) {
+      const veil = 1 - s.weather.overcast * .9, low = 1 - smooth(Math.max(s.sun.e, 0) * 2.2);
+      const col = mix([255, 236, 204], [255, 150, 76], low);
+      const y = Math.min(s.sun.y, s.H * .7), r = s.H * (1.1 + .5 * low);
+      const a = (.16 + .4 * low) * veil * smooth((s.sun.e + .38) / .38);
+      const rg = ctx.createRadialGradient(s.sun.x, y, 0, s.sun.x, y, r);
+      rg.addColorStop(0, rgb(col, a)); rg.addColorStop(.3, rgb(col, a * .45)); rg.addColorStop(1, rgb(col, 0));
+      ctx.fillStyle = rg; ctx.fillRect(0, 0, s.W, s.H);
+    }
+  }
+
+  // 2. 星と流れ星（街明かりのある地平線近くは少なく見える）
+  const starsLayer = (() => {
+    const r = rng(11);
+    const stars = Array.from({ length: 170 }, () => ({
+      x: r(), y: r() * .68, size: .35 + r() * r() * 1.05, phase: r() * 6.28, speed: .5 + r() * 1.6, mag: .35 + r() * .65,
+      color: r() < .15 ? [255, 226, 190] : r() < .3 ? [190, 214, 255] : [255, 255, 255],
+    }));
+    let meteor = null, nextMeteor = 4 + Math.random() * 8;
+    return (ctx, s) => {
+      const vis = s.night * (1 - s.weather.overcast) * (1 - s.atmos);
+      if (vis < .02) return;
+      for (const st of stars) {
+        const tw = s.reduced ? .8 : .6 + .4 * Math.sin(s.t * st.speed + st.phase);
+        ctx.fillStyle = rgb(st.color, vis * tw * st.mag * Math.pow(1 - st.y / .7, .7));
+        ctx.beginPath(); ctx.arc(st.x * s.W, st.y * s.H, st.size, 0, 6.283); ctx.fill();
+      }
+      if (s.reduced || vis < .6) return;
+      nextMeteor -= s.dt;
+      if (!meteor && nextMeteor <= 0) {
+        meteor = { x: (.15 + Math.random() * .7) * s.W, y: (.05 + Math.random() * .25) * s.H, a: .5 + Math.random() * .5, life: 0, dir: Math.random() < .5 ? -1 : 1 };
+        nextMeteor = 9 + Math.random() * 16;
+      }
+      if (meteor) {
+        meteor.life += s.dt;
+        const u = meteor.life / .9;
+        if (u >= 1) { meteor = null; return; }
+        const len = s.H * .2, sp = s.H * .55;
+        const dx = Math.cos(meteor.a) * meteor.dir, dy = Math.sin(meteor.a);
+        const hx = meteor.x + dx * sp * u, hy = meteor.y + dy * sp * u;
+        const g = ctx.createLinearGradient(hx, hy, hx - dx * len, hy - dy * len);
+        g.addColorStop(0, `rgba(255,255,255,${.9 * Math.sin(Math.PI * u) * vis})`); g.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.strokeStyle = g; ctx.lineWidth = 1; ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(hx - dx * len, hy - dy * len); ctx.stroke();
+      }
+    };
+  })();
+
+  // 3. 太陽と月
+  function sunMoonLayer(ctx, s) {
+    const veil = 1 - s.weather.overcast * .92 - s.atmos * .3;
+    if (s.sun.up && veil > .03) {
+      const { x, y, e } = s.sun;
+      const r = clamp(s.H * .03, 5, 10);
+      const col = mix([255, 120, 56], [255, 252, 240], smooth(e * 2.2));
+      const g = ctx.createRadialGradient(x, y, 0, x, y, r * 8);   // 白飛びした芯と、にじむ光
+      g.addColorStop(0, rgb(col, veil)); g.addColorStop(.11, rgb(col, veil)); g.addColorStop(.16, rgb(col, .42 * veil));
+      g.addColorStop(.4, rgb(col, .12 * veil)); g.addColorStop(1, rgb(col, 0));
+      ctx.fillStyle = g; ctx.fillRect(x - r * 8, y - r * 8, r * 16, r * 16);
+    }
+    const m = s.moon, alpha = clamp(veil, 0, 1) * Math.max(s.night, .3 * s.day + .15);
+    if (m.up && alpha > .03 && m.lit > .01) {
+      const { x, y } = m, p = s.moonPhase;
+      const r = clamp(s.H * .04, 6, 12);
+      const col = mix([250, 252, 255], [255, 246, 222], s.night);
+      if (s.night > .3) {
+        const g = ctx.createRadialGradient(x, y, r * .6, x, y, r * 6);
+        g.addColorStop(0, rgb(col, .3 * alpha * m.lit)); g.addColorStop(.3, rgb(col, .08 * alpha * m.lit)); g.addColorStop(1, rgb(col, 0));
+        ctx.fillStyle = g; ctx.fillRect(x - r * 6, y - r * 6, r * 12, r * 12);
+        ctx.fillStyle = rgb(mix(s.sky.top, [110, 124, 160], .18), s.night * clamp(veil, 0, 1));   // 影の側（地球照）
+        ctx.beginPath(); ctx.arc(x, y, r, 0, 6.283); ctx.fill();
+      }
+      // 光っている側：外縁の半円と、欠け際の半楕円でできた形（北半球なので満ちる月は右が光る）
+      const side = p < .5 ? 1 : -1, kx = Math.cos(2 * Math.PI * p);
+      ctx.beginPath();
+      for (let i = 0; i <= 24; i++) { const a = -Math.PI / 2 + Math.PI * i / 24; ctx.lineTo(x + side * r * Math.cos(a), y + r * Math.sin(a)); }
+      for (let i = 24; i >= 0; i--) { const a = -Math.PI / 2 + Math.PI * i / 24; ctx.lineTo(x + side * kx * r * Math.cos(a), y + r * Math.sin(a)); }
+      ctx.closePath(); ctx.fillStyle = rgb(col, alpha); ctx.fill();
+      ctx.clip();                                // 月の海
+      ctx.fillStyle = rgb([118, 128, 150], .2 * alpha);
+      for (const [ox, oy, or] of [[-.32, -.28, .34], [.12, -.4, .22], [.34, .12, .3], [-.18, .34, .24], [-.5, .1, .16]]) {
+        ctx.beginPath(); ctx.arc(x + ox * r, y + oy * r, or * r, 0, 6.283); ctx.fill();
+      }
+    }
+  }
+
+  // 4. 雲：ノイズから濃淡つきの雲を作り、ゆっくり流す
+  const cloudsLayer = (() => {
+    const TW = 384, TH = 160;
+    const maskShadow = offscreen(TW, TH), maskLit = offscreen(TW, TH);
+    const shadowCv = offscreen(TW, TH), litCv = offscreen(TW, TH);
+    let builtFor = -1, tintStamp = '';
+    const build = (cover) => {
+      const sh = new ImageData(TW, TH), li = new ImageData(TW, TH);
+      const th = .71 - cover * .55;
+      for (let y = 0; y < TH; y++) {
+        const fy = y / TH, v = Math.pow(fy, 1.5) * 2.6;       // 地平線に近いほど雲が平たく詰まって見える
+        const fade = 1 - smooth((fy - .6) / .3) * (1 - smooth((cover - .6) / .3));
+        for (let x = 0; x < TW; x++) {
+          const u = x / TW * 4;
+          const n = fbm(u, v, 5, 4);
+          const a = smooth((n - th) / .2) * fade;
+          const i = (y * TW + x) * 4;
+          sh.data[i] = sh.data[i + 1] = sh.data[i + 2] = li.data[i] = li.data[i + 1] = li.data[i + 2] = 255;
+          if (a <= 0) continue;
+          const lit = clamp(.42 + (n - fbm(u, v - .09, 4, 4)) * 5 + (1 - a) * .45, 0, 1);   // 上側ほど明るく、底は陰る
+          sh.data[i + 3] = a * 236; li.data[i + 3] = a * lit * 255;
+        }
+      }
+      maskShadow.getContext('2d').putImageData(sh, 0, 0);
+      maskLit.getContext('2d').putImageData(li, 0, 0);
+    };
+    const tint = (mask, cv, color) => {
+      const g = cv.getContext('2d');
+      g.globalCompositeOperation = 'copy'; g.drawImage(mask, 0, 0);
+      g.globalCompositeOperation = 'source-in'; g.fillStyle = color; g.fillRect(0, 0, TW, TH);
+    };
+    return (ctx, s) => {
+      const w = s.weather, cover = Math.round(w.cloud * 20) / 20;
+      if (cover < .05) return;
+      if (cover !== builtFor) { build(cover); builtFor = cover; tintStamp = ''; }
+      if (tintStamp !== s.stamp) {
+        tintStamp = s.stamp;
+        const lit = mix(mix(s.sky.bot, [255, 255, 255], .12 + .88 * s.day), [176, 182, 192], w.overcast * .62 * s.day);
+        const shadow = mix(mix(mix(s.sky.top, [18, 22, 38], .35), [150, 164, 190], s.day * .8), [92, 100, 114], w.overcast * .6 * s.day);
+        tint(maskShadow, shadowCv, rgb(shadow)); tint(maskLit, litCv, rgb(lit));
+      }
+      const dh = s.H * .76, dw = dh * (TW / TH) * 1.1;
+      const speed = s.H * (w.kind === 'rain' ? .014 : .006);
+      for (let x = -mod(s.t * speed + dw * .37, dw); x < s.W; x += dw) {
+        ctx.drawImage(shadowCv, x, 0, dw + .5, dh); ctx.drawImage(litCv, x, 0, dw + .5, dh);
+      }
+    };
+  })();
+
+  // 5. 山並み：奥ほど霞んで淡くなる4枚の稜線。冬は奥の山に雪
+  function mountainsLayer(ctx, s) {
+    const snowy = s.month === 12 || s.month <= 3;
+    const body = shade({ spring: [50, 80, 64], summer: [30, 66, 52], autumn: [88, 68, 48], winter: [58, 64, 78] }[s.season]);
+    const snow = mix(shade([240, 244, 250]), s.sky.bot, .22);
+    const ranges = [
+      { y: .6, amp: .1, fr: 1.7, seed: 3, near: .3 }, { y: .655, amp: .07, fr: 2.6, seed: 11, near: .46 },
+      { y: .705, amp: .05, fr: 3.8, seed: 23, near: .63 }, { y: .75, amp: .035, fr: 5.5, seed: 41, near: .8 },
+    ];
+    ranges.forEach((m, i) => {
+      const near = clamp(m.near - s.atmos * .7, .04, 1);
+      const col = mix(mix(s.haze, body, near), s.dark, (.3 * (1 - s.day) + .3 * s.warm) * near);
+      const ys = [];
+      for (let x = 0; x <= s.W + 2; x += 2) {
+        const u = x / s.W;
+        let y = m.y - m.amp * (fbm(x / s.H * m.fr + m.seed, m.seed * 1.7, 6) - .35) * 1.6;
+        if (i === 0) y -= .075 * Math.exp(-Math.pow((u - .27) / .11, 2)) + .045 * Math.exp(-Math.pow((u - .8) / .15, 2));
+        ys.push(y * s.H);
+      }
+      const g = ctx.createLinearGradient(0, (m.y - m.amp) * s.H, 0, (m.y + .1) * s.H);
+      g.addColorStop(0, rgb(col)); g.addColorStop(1, rgb(mix(col, s.haze, .6)));   // 谷あいにたまる霞
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.moveTo(0, s.H);
+      ys.forEach((y, k) => ctx.lineTo(k * 2, y));
+      ctx.lineTo(s.W, s.H); ctx.closePath(); ctx.fill();
+      if (snowy && i < 2) {
+        ctx.fillStyle = rgb(mix(snow, s.haze, (1 - near) * .55), i ? .5 : .85);
+        ys.forEach((y, k) => {
+          const high = clamp((m.y * s.H - y) / (m.amp * s.H) * 1.1, .15, 1.6);
+          const depth = s.H * (i ? .016 : .04) * (.25 + fbm(k * 2 / s.H * 11 + 7, 3.3, 3) * 1.5) * high;
+          ctx.fillRect(k * 2, y, 2, depth);
+        });
+      }
+    });
+  }
+
+  // 6. 街並み：望遠で重なって見えるビル群。夜は窓と街の灯り
+  const beacons = [];                            // 航空障害灯の位置（lightsLayer で点滅させる）
+  const cityLayer = (() => {
+    const TONES = [[216, 216, 212], [188, 196, 206], [228, 222, 210], [168, 178, 192], [238, 238, 236], [148, 160, 174], [204, 190, 176]];
+    const ROWS = 6;
+    const rows = Array.from({ length: ROWS }, (_, ri) => {
+      const r = rng(71 + ri * 13), d = ri / (ROWS - 1), list = []; let x = -.05 - r() * .05;
+      while (x < 5.2) {
+        const tall = r() < .07;
+        const w = lerp(.02, .062, d) * (.6 + r() * .9) * (tall ? .9 : 1);
+        const h = lerp(.016, .07, d) * (.5 + r() * 1.2) * (tall ? 2.3 : 1);
+        list.push({ x, w, h, tall, tone: r() * TONES.length | 0, id: ri * 1000 + list.length });
+        x += w * (r() < .25 ? 1.2 + r() * .5 : 1.04);
+      }
+      return list;
+    });
+    return (ctx, s) => {
+      beacons.length = 0;
+      const L = s.lights, litFrac = s.hour >= 5 && s.hour < 23 ? .5 : s.hour >= 23 ? .28 : .14;
+      // 電波塔（夜はライトアップ）
+      const tx = s.W * .71, ty = s.H * .77, th = s.H * .14;
+      ctx.strokeStyle = rgb(mix(mix(s.haze, shade([120, 124, 132]), .55), [190, 224, 255], L * .8)); ctx.lineWidth = .7;
+      ctx.beginPath();
+      ctx.moveTo(tx - s.H * .012, ty); ctx.lineTo(tx, ty - th); ctx.lineTo(tx + s.H * .012, ty);
+      for (const u of [.3, .55, .75]) { ctx.moveTo(tx - s.H * .012 * (1 - u), ty - th * u); ctx.lineTo(tx + s.H * .012 * (1 - u), ty - th * u); }
+      ctx.stroke();
+      beacons.push([tx, ty - th]);
+
+      rows.forEach((list, ri) => {
+        const d = ri / (ROWS - 1), baseY = s.H * lerp(.765, .905, d);
+        const hazeK = clamp(lerp(.62, .1, d) + s.atmos * .55, 0, .93);
+        const fl = Math.max(2, s.H * lerp(.007, .014, d)), cw = fl * 1.15;
+        const warm = new Path2D(), cool = new Path2D(), floors = new Path2D(), street = new Path2D();
+        for (const b of list) {
+          const x = b.x * s.H; if (x > s.W) break;
+          const w = b.w * s.H, h = b.h * s.H, top = baseY - h;
+          const face = mix(TONES[b.tone], [255, 178, 116], .5 * s.warm);
+          ctx.fillStyle = rgb(mix(shade(face), s.haze, hazeK));
+          ctx.fillRect(x, top, w + .4, h + s.H * .04);
+          const sw = w * .24;                                   // 太陽と反対側の面は陰になる
+          ctx.fillStyle = rgb(mix(shade(mix(TONES[b.tone], [20, 26, 40], .34)), s.haze, hazeK));
+          ctx.fillRect(s.sun.side < 0 ? x + w - sw : x, top, sw + .4, h + s.H * .04);
+          if (b.tall && d > .3) beacons.push([x + w / 2, top]);
+          const cols = Math.floor((w - 1) / cw), nfl = Math.floor((h - 1) / fl);
+          const ox = x + (w - cols * cw) / 2 + cw * .25;
+          for (let i = 0; i < nfl; i++) {
+            floors.rect(x + 1, top + 1 + i * fl + fl * .35, w - 2, Math.max(.6, fl * .4));
+            if (L <= 0) continue;
+            for (let j = 0; j < cols; j++) {
+              const k = hash(b.id * 131 + i * 17 + j * 3.7);
+              if (k < litFrac && L > hash(b.id + i * 7.3 + j * 1.9) * .8)
+                (hash(k * 91) < .24 ? cool : warm).rect(ox + j * cw, top + 1 + i * fl + fl * .3, Math.max(1, cw * .5), Math.max(1, fl * .5));
+            }
+          }
+          if (L > 0) for (let px = x; px < x + w; px += 2 + hash(b.id + px) * 5) street.rect(px, baseY - 1 + hash(px * 3.1) * 2, 1, 1);
+        }
+        ctx.fillStyle = rgb(mix([24, 34, 52], s.haze, hazeK), .2 * s.day); ctx.fill(floors);   // 昼は窓の列がうっすら見える
+        if (L > 0) {
+          const a = L * (1 - hazeK * .55);
+          ctx.fillStyle = `rgba(255,206,128,${.95 * a})`; ctx.fill(warm);
+          ctx.fillStyle = `rgba(214,232,255,${.9 * a})`; ctx.fill(cool);
+          ctx.fillStyle = `rgba(255,170,90,${.8 * a})`; ctx.fill(street);
+        }
+      });
+      ctx.fillStyle = rgb(shade(s.weather.kind === 'snow' ? [214, 220, 228] : [44, 48, 54])); ctx.fillRect(0, s.H * .905, s.W, s.H * .1);
+      if (L > 0) {                                // 街明かりが夜空の低いところをぼんやり染める
+        ctx.globalCompositeOperation = 'lighter';
+        const g = ctx.createLinearGradient(0, s.H * .56, 0, s.H * .95);
+        g.addColorStop(0, 'rgba(255,160,90,0)'); g.addColorStop(.7, `rgba(255,160,90,${.17 * L * (1 + s.atmos)})`); g.addColorStop(1, `rgba(255,160,90,${.06 * L})`);
+        ctx.fillStyle = g; ctx.fillRect(0, s.H * .56, s.W, s.H * .39);
+        ctx.globalCompositeOperation = 'source-over';
+      }
+    };
+  })();
+
+  // 7. 手前のケヤキ並木の梢（季節で葉の色が変わる。12月はイルミネーション）
+  const bulbs = [new Path2D(), new Path2D(), new Path2D(), new Path2D()];
+  const treesLayer = (() => {
+    const AUTUMN = [[[120, 50, 24], [236, 134, 50]], [[132, 86, 22], [244, 196, 72]], [[104, 36, 26], [212, 86, 46]], [[124, 70, 24], [230, 152, 56]], [[136, 98, 26], [248, 210, 92]]];
+    const makeTree = (seed) => {
+      const r = rng(seed), segs = [], lights = [];
+      const grow = (x, y, ang, len, w, depth) => {       // ほうき状に枝分かれするケヤキの樹形
+        const x2 = x + Math.sin(ang) * len, y2 = y + Math.cos(ang) * len;
+        segs.push([x, y, x2, y2, w, depth]);
+        if (depth >= 1) for (let d = .015; d < len; d += .028) lights.push([x + (x2 - x) * d / len, y + (y2 - y) * d / len, r() * 4 | 0]);
+        if (depth >= 5) return;
+        const n = depth === 0 ? 3 : 2 + (r() < .35 ? 1 : 0), spread = depth === 0 ? .4 : .5;
+        for (let i = 0; i < n; i++) {
+          const a = ang * .85 + (i / (n - 1) - .5) * 2 * spread * (.8 + r() * .4) + (r() - .5) * .14;
+          grow(x2, y2, a, len * (.68 + r() * .12), w * .6, depth + 1);
+        }
+      };
+      grow(0, 0, 0, .3, .05, 0);
+      return { segs, lights, jitter: r() - .5, size: .9 + r() * .22, tint: r() * AUTUMN.length | 0, seed };
+    };
+    const trees = Array.from({ length: 12 }, (_, i) => makeTree(101 + i * 7));
+    // 葉のかたまり：小さな点をたくさん重ね、太陽の側と上側を明るくする
+    const crown = (ctx, s, cx, cy, rx, ry, dark, light, seed, count) => {
+      const r = rng(seed);
+      const lumps = Array.from({ length: 9 }, () => { const a = r() * 6.283, q = Math.sqrt(r()) * .75; return [Math.cos(a) * q, Math.sin(a) * q * .9]; });
+      ctx.fillStyle = rgb(mix(dark, s.dark, .35));
+      ctx.beginPath(); for (const [lx, ly] of lumps) { ctx.moveTo(cx + lx * rx + rx * .5, cy + ly * ry); ctx.ellipse(cx + lx * rx, cy + ly * ry, rx * .5, ry * .5, 0, 0, 6.283); } ctx.fill();
+      const dabs = [];
+      for (let i = 0; i < count; i++) {
+        const [lx, ly] = lumps[r() * lumps.length | 0];
+        const a = r() * 6.283, q = Math.sqrt(r()) * .5;
+        const dx = lx + Math.cos(a) * q, dy = ly + Math.sin(a) * q;
+        dabs.push([dx, dy, .46 - dy * .5 + s.sun.side * dx * .25 * s.day + (r() - .5) * .6, .035 + r() * .06]);
+      }
+      dabs.sort((a, b) => a[2] - b[2]);
+      for (const [dx, dy, l, rad] of dabs) {
+        ctx.fillStyle = rgb(mix(dark, light, clamp(l, 0, 1)), .9);
+        ctx.beginPath(); ctx.arc(cx + dx * rx, cy + dy * ry, rad * rx, 0, 6.283); ctx.fill();
+      }
+    };
+    return (ctx, s) => {
+      for (let g = 0; g < 4; g++) bulbs[g] = new Path2D();
+      const n = clamp(Math.round(s.W / (s.H * .3)), 4, trees.length);
+      const warm = (c) => shade(mix(c, [255, 176, 110], .22 * s.warm));
+      if (s.season === 'spring') {                 // 並木の向こうに桜
+        for (let i = 0; i < n * 2; i++) {
+          const x = (i + .3 + hash(i * 5.1) * .5) / (n * 2) * s.W;
+          crown(ctx, s, x, s.H * (.895 + hash(i * 2.3) * .015), s.H * .07, s.H * .045, warm([206, 140, 164]), warm([255, 232, 240]), 900 + i, 90);
+        }
+      }
+      for (let i = 0; i < n; i++) {
+        const tr = trees[i];
+        const x = (i + .5 + tr.jitter * .22) / n * s.W;
+        if (s.season !== 'winter') {
+          const [dark, light] = s.season === 'spring' ? [[62, 108, 44], [176, 216, 108]] : s.season === 'summer' ? [[16, 58, 30], [92, 156, 66]] : AUTUMN[tr.tint];
+          crown(ctx, s, x, s.H * (.95 - .02 * tr.size), s.H * .17 * tr.size, s.H * .115 * tr.size, warm(dark), warm(light), tr.seed, 700);
+          continue;
+        }
+        // 冬：葉を落とした枝。幹の根元は画面の下に隠れている
+        const baseY = s.H * 1.13, th = s.H * .42 * tr.size;
+        ctx.strokeStyle = rgb(mix(shade(s.illumination ? [110, 80, 52] : [66, 56, 52]), s.haze, .12)); ctx.lineCap = 'round';
+        for (const [x1, y1, x2, y2, w] of tr.segs) {
+          ctx.lineWidth = Math.max(.45, w * th);
+          ctx.beginPath(); ctx.moveTo(x + x1 * th, baseY - y1 * th); ctx.lineTo(x + x2 * th, baseY - y2 * th); ctx.stroke();
+        }
+        if (!s.illumination) continue;
+        ctx.globalCompositeOperation = 'lighter';
+        const bloom = ctx.createRadialGradient(x, s.H * .9, 0, x, s.H * .9, s.H * .24);
+        bloom.addColorStop(0, 'rgba(255,170,70,.3)'); bloom.addColorStop(1, 'rgba(255,170,70,0)');
+        ctx.fillStyle = bloom; ctx.fillRect(x - s.H * .24, s.H * .66, s.H * .48, s.H * .34);
+        const glow = new Path2D(), core = new Path2D();
+        for (const [lx, ly, grp] of tr.lights) {
+          const px = x + lx * th, py = baseY - ly * th;
+          if (py > s.H + 2) continue;
+          glow.moveTo(px + 2, py); glow.arc(px, py, 2, 0, 6.283);
+          core.rect(px - .5, py - .5, 1, 1);
+          bulbs[grp].rect(px - .6, py - .6, 1.2, 1.2);
+        }
+        ctx.fillStyle = 'rgba(255,160,60,.13)'; ctx.fill(glow);
+        ctx.fillStyle = 'rgba(255,226,160,.8)'; ctx.fill(core);
+        ctx.globalCompositeOperation = 'source-over';
+      }
+    };
+  })();
+
+  // 8. 明滅する灯り（イルミネーションの電球、ビルと電波塔の赤い灯）
+  function lightsLayer(ctx, s) {
+    if (s.lights > .2) {
+      const blink = s.reduced ? .8 : .5 + .5 * Math.sin(s.t * 2.2);
+      for (const [x, y] of beacons) {
+        const g = ctx.createRadialGradient(x, y, 0, x, y, 3.5);
+        g.addColorStop(0, `rgba(255,80,60,${s.lights * (.3 + .7 * blink)})`); g.addColorStop(1, 'rgba(255,80,60,0)');
+        ctx.fillStyle = g; ctx.fillRect(x - 4, y - 4, 8, 8);
+      }
+    }
+    if (s.illumination && s.season === 'winter') {
+      ctx.globalCompositeOperation = 'lighter';
+      for (let g = 0; g < 4; g++) {
+        const tw = s.reduced ? .5 : .5 + .5 * Math.sin(s.t * 1.7 + g * 1.6);
+        ctx.fillStyle = `rgba(255,236,190,${.75 * tw})`; ctx.fill(bulbs[g]);
+      }
+    }
+  }
+
+  // 9. 季節の演出（春：桜の花びら、秋：落ち葉）
+  const seasonLayer = (() => {
+    const r = rng(31);
+    const bits = Array.from({ length: 26 }, () => ({ x: r(), y: r(), sp: .03 + r() * .04, sway: r() * 6.28, rot: r() * 6.28, size: .5 + r() * 1.1, c: r() }));
+    return (ctx, s) => {
+      const spring = s.season === 'spring';
+      if (!spring && s.season !== 'autumn') return;
+      const n = Math.round((spring ? 26 : 9) * (s.reduced ? .5 : 1));
+      for (let i = 0; i < n; i++) {
+        const b = bits[i];
+        const y = mod(b.y + s.t * b.sp, 1.08) - .04;
+        const x = mod(b.x + s.t * b.sp * .7 + .03 * Math.sin(s.t * .9 + b.sway), 1.1) - .05;
+        const col = spring ? mix([255, 222, 232], [246, 178, 202], b.c) : mix([226, 154, 54], [190, 78, 40], b.c);
+        const size = clamp(s.H * .011, 1.8, 3.4) * b.size;
+        ctx.save();
+        ctx.translate(x * s.W, y * s.H); ctx.rotate(b.rot + s.t * (.6 + b.c));
+        ctx.fillStyle = rgb(mix(col, s.dark, s.dim * .6), b.size > 1.2 ? .55 : .9);   // 大きい＝手前＝少しぼける
+        ctx.beginPath(); ctx.ellipse(0, 0, size, size * (.45 + .35 * Math.abs(Math.sin(s.t * 1.3 + b.sway))), 0, 0, 6.283); ctx.fill();
+        ctx.restore();
+      }
+    };
+  })();
+
+  // 10. 雨・雪（手前の粒ほど大きく、ぼけて見える）
+  const precipLayer = (() => {
+    const r = rng(47);
+    const drops = Array.from({ length: 300 }, () => ({ x: r(), y: r(), v: .75 + r() * .5, z: r(), sway: r() * 6.28 }));
+    const flake = offscreen(32, 32);
+    { const g = flake.getContext('2d'), rg = g.createRadialGradient(16, 16, 0, 16, 16, 16);
+      rg.addColorStop(0, 'rgba(255,255,255,1)'); rg.addColorStop(.35, 'rgba(255,255,255,.7)'); rg.addColorStop(1, 'rgba(255,255,255,0)');
+      g.fillStyle = rg; g.fillRect(0, 0, 32, 32); }
+    return (ctx, s) => {
+      const w = s.weather;
+      if (w.kind !== 'rain' && w.kind !== 'snow') return;
+      const density = s.W * s.H / 100000 * w.intensity * (s.reduced ? .5 : 1);
+      if (w.kind === 'rain') {
+        const n = Math.min(drops.length, Math.round(190 * density));
+        const col = mix([150, 168, 196], [232, 240, 250], s.day);
+        ctx.lineCap = 'round';
+        for (let pass = 0; pass < 2; pass++) {     // 奥の細い雨と、手前の長い雨
+          ctx.strokeStyle = rgb(col, pass ? .34 : .2); ctx.lineWidth = pass ? .9 : .5;
+          ctx.beginPath();
+          for (let i = pass; i < n; i += 2) {
+            const d = drops[i], len = s.H * (pass ? .11 : .055) * (.6 + d.z * .8), sp = pass ? 2.3 : 1.5;
+            const y = mod(d.y + s.t * sp * d.v, 1.15) * s.H - len;
+            const x = mod(d.x - s.t * .3 * sp * d.v * .5, 1.15) * s.W;
+            ctx.moveTo(x, y); ctx.lineTo(x - len * .16, y + len);
+          }
+          ctx.stroke();
+        }
+      } else {
+        const n = Math.min(drops.length, Math.round(150 * density));
+        ctx.globalAlpha = .55 + .4 * s.day;
+        for (let i = 0; i < n; i++) {
+          const d = drops[i], near = d.z * d.z;
+          const size = 2.2 + near * s.H * .04;
+          const y = mod(d.y + s.t * (.06 + near * .1) * d.v, 1.08) * s.H - size;
+          const x = mod(d.x + .02 * Math.sin(s.t * .8 + d.sway) + s.t * .012, 1.08) * s.W - size;
+          ctx.globalAlpha = (.55 + .4 * s.day) * (1 - near * .55);
+          ctx.drawImage(flake, x, y, size, size);
+        }
+      }
+    };
+  })();
+
+  // 11. 霧：流れる霧のかたまり
+  const fogLayer = (() => {
+    const r = rng(61);
+    const banks = Array.from({ length: 7 }, () => ({ x: r(), y: .4 + r() * .55, w: .5 + r() * .5, sp: (r() - .3) * .012 }));
+    return (ctx, s) => {
+      if (s.weather.kind !== 'fog') return;
+      const col = mix([80, 88, 104], [234, 238, 242], s.day);
+      const g = ctx.createLinearGradient(0, 0, 0, s.H);
+      g.addColorStop(0, rgb(col, .1)); g.addColorStop(.7, rgb(col, .34)); g.addColorStop(1, rgb(col, .2));
+      ctx.fillStyle = g; ctx.fillRect(0, 0, s.W, s.H);
+      for (const b of banks) {
+        const x = (mod(b.x + s.t * b.sp, 1.6) - .3) * s.W, y = b.y * s.H, rw = b.w * s.W;
+        ctx.save(); ctx.translate(x, y); ctx.scale(1, .16);
+        const rg = ctx.createRadialGradient(0, 0, 0, 0, 0, rw);
+        rg.addColorStop(0, rgb(col, .4)); rg.addColorStop(1, rgb(col, 0));
+        ctx.fillStyle = rg; ctx.beginPath(); ctx.arc(0, 0, rw, 0, 6.283); ctx.fill();
+        ctx.restore();
+      }
+    };
+  })();
+
+  // 12. 写真らしい仕上げ：フィルムの粒子、周辺の落ち込み、文字を読みやすくする左下の影
+  const finishLayer = (() => {
+    const tile = offscreen(128, 128);
+    { const g = tile.getContext('2d'), im = g.createImageData(128, 128), r = rng(5);
+      for (let i = 0; i < im.data.length; i += 4) { im.data[i] = im.data[i + 1] = im.data[i + 2] = r() * 255; im.data[i + 3] = 255; }
+      g.putImageData(im, 0, 0); }
+    let pattern = null;
+    return (ctx, s) => {
+      pattern = pattern || ctx.createPattern(tile, 'repeat');
+      ctx.globalCompositeOperation = 'overlay'; ctx.globalAlpha = .07;
+      ctx.fillStyle = pattern; ctx.fillRect(0, 0, s.W, s.H);
+      ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+      const R = Math.hypot(s.W, s.H) / 2;
+      const v = ctx.createRadialGradient(s.W / 2, s.H * .45, R * .55, s.W / 2, s.H * .45, R * 1.05);
+      v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(1, 'rgba(0,0,0,.3)');
+      ctx.fillStyle = v; ctx.fillRect(0, 0, s.W, s.H);
+      const g = ctx.createRadialGradient(0, s.H, 0, 0, s.H, Math.min(s.W * .75, 240));
+      g.addColorStop(0, 'rgba(0,0,0,.5)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = g; ctx.fillRect(0, 0, s.W, s.H);
+    };
+  })();
+
+  // cache が同じレイヤーは1枚の画像にまとめて保存し、s.stamp が変わったときだけ描き直す（動かない層）
+  const layers = [
+    { name: 'sky', draw: skyLayer, cache: 'sky' },
+    { name: 'stars', draw: starsLayer },
+    { name: 'sunMoon', draw: sunMoonLayer, cache: 'sunMoon' },
+    { name: 'clouds', draw: cloudsLayer },
+    { name: 'mountains', draw: mountainsLayer, cache: 'ground' },
+    { name: 'city', draw: cityLayer, cache: 'ground' },
+    { name: 'trees', draw: treesLayer, cache: 'ground' },
+    { name: 'lights', draw: lightsLayer },
+    { name: 'season', draw: seasonLayer },
+    { name: 'precipitation', draw: precipLayer },
+    { name: 'fog', draw: fogLayer },
+    { name: 'finish', draw: finishLayer },
+    // { name: 'streak', draw: streakLayer },  ← 将来：data.json を読んで右下に炎を描く
+  ];
+
+  // ───────── 描画ループ ─────────
+  const caches = {};
+  function resize() {
+    s.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    s.W = Math.max(1, window.innerWidth); s.H = Math.max(1, window.innerHeight);
+    canvas.width = Math.round(s.W * s.dpr); canvas.height = Math.round(s.H * s.dpr);
+    ctx.setTransform(s.dpr, 0, 0, s.dpr, 0, 0);
+  }
+  function render() {
+    update();
+    const done = new Set();
+    for (const layer of layers) {
+      if (!layer.cache) { ctx.save(); layer.draw(ctx, s); ctx.restore(); continue; }
+      if (done.has(layer.cache)) continue;
+      done.add(layer.cache);
+      const c = caches[layer.cache] || (caches[layer.cache] = { cv: document.createElement('canvas'), stamp: '' });
+      if (c.stamp !== s.stamp) {
+        c.stamp = s.stamp;
+        c.cv.width = canvas.width; c.cv.height = canvas.height;
+        const g = c.cv.getContext('2d');
+        g.setTransform(s.dpr, 0, 0, s.dpr, 0, 0);
+        for (const l of layers) if (l.cache === layer.cache) { g.save(); l.draw(g, s); g.restore(); }
+      }
+      ctx.drawImage(c.cv, 0, 0, s.W, s.H);
+    }
+  }
+  let raf = 0, last = 0, onScreen = true;
+  function frame(ts) {
+    raf = requestAnimationFrame(frame);
+    const el = ts - last;
+    if (el < 1000 / 30 - 2) return;              // 30fpsで十分
+    last = ts;
+    s.dt = Math.min(el / 1000, .1) * (s.reduced ? .25 : 1);   // 動きを控えめに：全体を1/4の速さに
+    s.t += s.dt;
+    render();
+  }
+  function setRunning() {
+    const run = !document.hidden && onScreen;
+    if (run && !raf) { last = performance.now(); raf = requestAnimationFrame(frame); }
+    if (!run && raf) { cancelAnimationFrame(raf); raf = 0; }
+  }
+
+  window.addEventListener('resize', () => { resize(); render(); });
+  document.addEventListener('visibilitychange', () => {
+    setRunning();
+    if (!document.hidden && Date.now() - live.at > REFRESH_MS) fetchWeather();
+  });
+  if ('IntersectionObserver' in window) {       // 画面外にスクロールされたときも止める
+    new IntersectionObserver((e) => { onScreen = e[e.length - 1].isIntersecting; setRunning(); }).observe(canvas);
+  }
+  const onMq = () => { s.reduced = reduceMq.matches; };
+  reduceMq.addEventListener ? reduceMq.addEventListener('change', onMq) : reduceMq.addListener(onMq);
+
+  resize(); render(); setRunning();
+  fetchWeather();
+  setInterval(() => { if (!document.hidden) fetchWeather(); }, REFRESH_MS);
+
+  window.sendaiSky = { scene: s, layers, render };   // 拡張・デバッグ用
+})();
+</script>
+</body>
+</html>
